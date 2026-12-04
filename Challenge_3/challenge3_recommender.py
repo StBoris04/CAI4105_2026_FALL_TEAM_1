@@ -1,27 +1,3 @@
-# %% [markdown]
-# # Challenge 3 - Recommender System: Item Rating Prediction
-#
-# **Goal:** Predict the rating (1 to 5) a user would give an item, using only historical user-item ratings.
-# We compare collaborative filtering and matrix factorization models with cross-validated RMSE,
-# tune them, select a final model, and generate `predictions.csv` for `challenge3_test.csv`.
-#
-# **Workflow**
-#
-# | Section | What happens |
-# |---|---|
-# | 1 | Load and explore the data (rating distribution, user and item activity, sparsity) |
-# | 2 | Prepare the data and define the validation strategy (5-fold CV on observed ratings) |
-# | 3 | Mean-based baselines (global mean, user mean, item mean, regularized bias baseline) |
-# | 4 | User-based KNN (lab version with `KNNImputer` + improved version with similarity measures) |
-# | 5 | Item-based KNN (same two versions) |
-# | 6 | Matrix factorization (`TruncatedSVD` lab version + biased MF trained with SGD) |
-# | 7 | Compare all models with default settings |
-# | 8 | Improve the models with hyperparameter tuning |
-# | 9 | Blend the best models |
-# | 10 | Select the final model |
-# | 11 | Train on the full training set and generate predictions |
-
-# %%
 import time
 
 import matplotlib.pyplot as plt
@@ -37,14 +13,6 @@ RANDOM_STATE = 42
 np.random.seed(RANDOM_STATE)
 pd.set_option("display.precision", 4)
 
-# %% [markdown]
-# ## 1. Load and explore the data
-#
-# * `challenge3_train.csv`: 7,500 ratings with the target `rating`. Used for everything: exploration, validation, tuning and final training.
-# * `challenge3_test.csv`: 2,500 user-item pairs without ratings. Used **only** at the very end to generate predictions.
-# * `ID` identifies each observation. It is not a predictor.
-
-# %%
 ratings = pd.read_csv("challenge3_train.csv")
 test_data = pd.read_csv("challenge3_test.csv")
 
@@ -52,40 +20,18 @@ print("Training data:", ratings.shape)
 print("Test data:    ", test_data.shape)
 ratings.head()
 
-# %% [markdown]
-# ### Data quality checks
-#
-# The data were already cleaned, but we confirm there are no missing values, no duplicated
-# user-item pairs, and that ratings are integers from 1 to 5.
 
-# %%
 print("Missing values in training data:\n", ratings.isna().sum(), "\n")
 print("Missing values in test data:\n", test_data.isna().sum(), "\n")
 print("Duplicated user-item pairs (train):", ratings.duplicated(["user_id", "item_id"]).sum())
 print("Rating values:", sorted(ratings.rating.unique()))
 print("Users:", ratings.user_id.nunique(), "| Items:", ratings.item_id.nunique())
 
-# %% [markdown]
-# ### Rating distribution
-#
-# Ratings are skewed toward the high end (4 and 5 are most common). The global mean is close to 3.9.
-# Any useful model must beat simply predicting this mean.
-
-# %%
 rating_counts = ratings.rating.value_counts().sort_index()
 print(pd.DataFrame({"count": rating_counts, "share": (rating_counts / len(ratings)).round(3)}))
 print(f"\nMean rating: {ratings.rating.mean():.3f} | Std: {ratings.rating.std():.3f}")
 
-# %% [markdown]
-# ### User and item activity
-#
-# * **User activity:** how many ratings each user gave.
-# * **Item activity:** how many ratings each item received.
-# * The spread of **average rating per user** and **per item** tells us how much of the rating is explained by
-#   "this user is generous / harsh" and "this item is good / bad". These are the user and item **biases**
-#   used later by the bias baseline and matrix factorization.
 
-# %%
 user_activity = ratings.groupby("user_id").size()
 item_activity = ratings.groupby("item_id").size()
 user_mean = ratings.groupby("user_id").rating.mean()
@@ -117,15 +63,6 @@ axes[1].set(title="Average rating per item", xlabel="Average rating", ylabel="It
 plt.tight_layout()
 plt.show()
 
-# %% [markdown]
-# ### Sparsity of the user-item matrix
-#
-# * **Sparsity** is the percentage of missing cells in the user-item matrix.
-# * 200 users x 200 items = 40,000 cells, but only 7,500 are observed, so about 81% are missing.
-# * Each user rated only about 37 of 200 items on average, so neighbors share few co-rated items.
-#   That makes similarity estimates noisy and is a key reason to use regularization and shrinkage later.
-
-# %%
 ratings_as_matrix = ratings.pivot(index="user_id", columns="item_id", values="rating")
 print("Matrix shape:", ratings_as_matrix.shape)
 print(f"Sparsity: {ratings_as_matrix.isna().mean().mean():.1%}")
@@ -137,41 +74,7 @@ print("Test pairs already rated in training:",
       len(test_data.merge(ratings, on=["user_id", "item_id"])))
 ratings_as_matrix
 
-# %% [markdown]
-# **Exploration takeaways**
-#
-# * Ratings are concentrated at 3 to 5, so predicting the mean already gives an RMSE close to 1.
-# * Users differ in how generous they are and items differ in quality: biases should help.
-# * The matrix is very sparse: models must estimate the 81% of missing cells using limited overlap.
-# * Every test user and item appears in training, so every test rating can be personalized.
 
-# %% [markdown]
-# ## 2. Prepare the data and define the validation strategy
-#
-# ### Preprocessing
-#
-# * Ratings are already numeric on a 1 to 5 scale, so no encoding or scaling of the target is needed.
-# * **Missing ratings are not zero ratings.** Each model handles them explicitly:
-#   KNN ignores them when computing similarities, TruncatedSVD needs them filled first,
-#   and SGD matrix factorization learns only from observed ratings.
-# * `ID` is dropped as a predictor.
-# * The user-item matrix always has the same shape (all 200 users x all 200 items, using the IDs in the training data),
-#   so a cell position always refers to the same user and item, whatever fold we are in.
-#
-# ### Validation strategy: 5-fold cross-validation over observed ratings
-#
-# * We split **observed ratings**, not users or items, because the task is to fill in missing cells for known users and items.
-# * With only 7,500 ratings, a single 80/20 split gives an RMSE estimate that moves by about 0.01 to 0.02 depending on the split.
-#   Many models here differ by less than that, so we use **5-fold CV** and report the mean and standard deviation.
-# * For each fold, the user-item matrix and every model are built **only from the 4 training folds**.
-#   Validation ratings are never placed in the training matrix (no leakage).
-# * The same 5 folds (fixed `random_state`) are used for every model and every hyperparameter setting,
-#   so comparisons are fair.
-# * We record **training RMSE** too. A large gap between training and validation RMSE indicates overfitting;
-#   both being high indicates underfitting.
-# * The test file is not touched until Section 11.
-
-# %%
 ALL_USERS = pd.Index(np.sort(ratings.user_id.unique()), name="user_id")
 ALL_ITEMS = pd.Index(np.sort(ratings.item_id.unique()), name="item_id")
 N_USERS, N_ITEMS = len(ALL_USERS), len(ALL_ITEMS)
@@ -199,21 +102,6 @@ for k, (train_idx, val_idx) in enumerate(FOLDS, start=1):
     print(f"Fold {k}: train={len(train_idx)}, validation={len(val_idx)}, "
           f"users in train={fold_train.user_id.nunique()}, items in train={fold_train.item_id.nunique()}")
 
-# %% [markdown]
-# Every training fold contains all 200 users and all 200 items, so every validation pair can be located in the
-# training matrix.
-#
-# ### The cross-validation helper
-#
-# Like in the lab, every model returns a **full matrix of estimated ratings** (users x items).
-# The helper then pulls out the cells for the validation ratings using their row and column positions:
-#
-# 1. Build the model from the training folds only.
-# 2. Clip predictions to the valid 1 to 5 range.
-# 3. Extract the predicted cells for validation ratings (validation RMSE) and for training ratings (training RMSE).
-# 4. Store the out-of-fold predictions so we can blend models later.
-
-# %%
 def cross_validate(model_fn, **params):
     """5-fold CV of a model function that maps a training DataFrame to a full prediction matrix."""
     val_scores, train_scores = [], []
@@ -250,28 +138,7 @@ def summarize(results):
 
 results = {}  # every evaluated model goes here
 
-# %% [markdown]
-# ## 3. Mean-based baselines
-#
-# Baselines tell us how much the collaborative models actually add.
-#
-# | Model | Prediction for user u, item i |
-# |---|---|
-# | Global mean | $\mu$ (same number for everyone) |
-# | User mean | average rating of user u |
-# | Item mean | average rating of item i |
-# | Bias baseline | $\mu + b_u + b_i$ |
-#
-# The **bias baseline** estimates a user offset $b_u$ (generous or harsh rater) and an item offset $b_i$
-# (better or worse than average) together. They are fitted by alternating regularized averages:
-#
-# $$ b_i = \frac{\sum_{u}(r_{ui} - \mu - b_u)}{n_i + \lambda_i}, \qquad b_u = \frac{\sum_{i}(r_{ui} - \mu - b_i)}{n_u + \lambda_u} $$
-#
-# The regularization $\lambda$ shrinks the offset of users or items with few ratings toward 0,
-# because an average based on few ratings is unreliable. This baseline is also reused inside the improved KNN
-# and matrix factorization models.
 
-# %%
 def global_mean_model(train_df):
     return np.full((N_USERS, N_ITEMS), train_df.rating.mean())
 
@@ -311,26 +178,7 @@ results["Item mean"] = cross_validate(item_mean_model)
 results["Bias baseline (reg=10)"] = cross_validate(bias_baseline_model)
 summarize(results)
 
-# %% [markdown]
-# **Interpretation:** the global mean is the floor every model must beat. Combining user and item biases gives
-# a large improvement over any single mean, which confirms what the exploration showed: a big part of each rating
-# is explained by who is rating and what is being rated.
 
-# %% [markdown]
-# ## 4. User-based KNN
-#
-# ### 4a. Lab version: `KNNImputer`
-#
-# Rows are users and columns are items. To estimate a missing rating, `KNNImputer`:
-#
-# 1. Calculates `nan_euclidean` distances between users over the items both users rated.
-# 2. Finds the `n_neighbors` nearest users who rated the target item.
-# 3. Averages their ratings (uniform weights by default).
-#
-# `KNNImputer` keeps observed training ratings unchanged, so its **training RMSE is 0 by construction**
-# and cannot be used to judge overfitting. Only validation RMSE is meaningful for it.
-
-# %%
 def knn_imputer_model(train_df, n_neighbors=5, weights="uniform", kind="user"):
     """User-based (kind='user') or item-based (kind='item') KNN using scikit-learn's KNNImputer."""
     matrix = build_matrix(train_df)
@@ -344,40 +192,7 @@ def knn_imputer_model(train_df, n_neighbors=5, weights="uniform", kind="user"):
 results["User KNN - KNNImputer (k=5)"] = cross_validate(knn_imputer_model, n_neighbors=5, kind="user")
 summarize(results)
 
-# %% [markdown]
-# ### 4b. Improved version: similarity measures + mean-centering
-#
-# `KNNImputer` has two weaknesses for ratings:
-#
-# * It only supports Euclidean distance, which treats "user A rates everything 1 point higher than user B" as dissimilar.
-# * It averages raw ratings, so a harsh neighbor pulls the prediction down even if they agree with the target user's taste.
-#
-# Our own KNN collaborative filtering fixes both, following the standard "KNN with baseline" approach:
-#
-# **Similarity measures** (computed only on co-rated items):
-#
-# | Measure | Idea |
-# |---|---|
-# | `cosine` | cosine of the angle between the raw rating vectors |
-# | `msd` | $1 / (1 + \text{mean squared difference})$ |
-# | `pearson` | correlation after subtracting each user's own mean |
-# | `pearson_baseline` | correlation of residuals after removing the bias baseline $\mu + b_u + b_i$ |
-#
-# **Shrinkage:** a similarity based on 3 co-rated items is unreliable, so it is multiplied by
-# $\frac{n_{common}}{n_{common} + \text{shrinkage}}$.
-#
-# **Prediction (mean-centered):** start from the bias baseline and add the similarity-weighted residuals of the
-# k most similar users who rated the item:
-#
-# $$ \hat r_{ui} = b_{ui} + \frac{\sum_{v \in N_k(u,i)} s_{uv}\,(r_{vi} - b_{vi})}{\sum_{v \in N_k(u,i)} s_{uv}}, \qquad b_{ui} = \mu + b_u + b_i $$
-#
-# Only neighbors with positive similarity are used. If no neighbor qualifies, the prediction falls back to the baseline,
-# so every missing cell gets a sensible estimate. The target user is never their own neighbor, so the training RMSE
-# for this model is a genuine (not trivially 0) error.
-#
-# The same function handles item-based KNN by transposing the matrix (Section 5).
 
-# %%
 def similarity_matrix(X, observed, measure, shrinkage=0):
     """Similarity between rows of X using only co-observed columns.
     X has 0 in unobserved cells, observed is a boolean mask of the same shape."""
@@ -448,60 +263,13 @@ results["User KNN - raw avg, cosine (k=40)"] = cross_validate(knn_cf_model, kind
 results["User KNN - centered, pearson_baseline (k=40)"] = cross_validate(knn_cf_model, kind="user")
 summarize(results)
 
-# %% [markdown]
-# **Interpretation:** averaging raw neighbor ratings (with more neighbors and a better similarity) helps compared with
-# `KNNImputer`, but it is still worse than the bias baseline. Mean-centering on the bias baseline lets the neighbors only
-# correct what the baseline misses, which is why the centered version scores much better.
-# Its training RMSE is far below its validation RMSE, a sign that neighbor corrections partly fit noise;
-# the number of neighbors and the shrinkage are tuned in Section 8 to control that.
 
-# %% [markdown]
-# ## 5. Item-based KNN
-#
-# Same models, but neighbors are **items** instead of users. We transpose the matrix:
-#
-# | | User-based KNN | Item-based KNN |
-# |---|---|---|
-# | Rows | Users | Items |
-# | Columns | Items | Users |
-# | Neighbors | Similar users | Similar items |
-#
-# To estimate user u's rating of item i, item-based KNN looks at the items most similar to i **that user u already rated**
-# and uses u's own ratings of them. The second transpose restores the users x items orientation so the same
-# row and column positions can be used for evaluation.
-#
-# Item-based models are often more stable than user-based ones because each item here has at least 23 ratings
-# (users have as few as 13), so item similarities rest on more data.
-
-# %%
 results["Item KNN - KNNImputer (k=5)"] = cross_validate(knn_imputer_model, n_neighbors=5, kind="item")
 results["Item KNN - raw avg, cosine (k=40)"] = cross_validate(knn_cf_model, kind="item", measure="cosine", centered=False)
 results["Item KNN - centered, pearson_baseline (k=40)"] = cross_validate(knn_cf_model, kind="item")
 summarize(results)
 
-# %% [markdown]
-# ## 6. Matrix factorization
-#
-# Matrix factorization represents each user and each item with a small number of **latent factors**:
-#
-# $$ \underbrace{R}_{200 \times 200} \approx \underbrace{P}_{200 \times k} \times \underbrace{Q^T}_{k \times 200} $$
-#
-# The predicted rating is the dot product of the user's factor vector and the item's factor vector.
-# The number of factors $k$ controls complexity: too few underfit, too many can memorize noise.
-#
-# ### 6a. Lab version: `TruncatedSVD`
-#
-# `TruncatedSVD` cannot handle `NaN`, so missing cells must be filled first.
-#
-# * **Mean fill (lab):** fill with the global mean. The model then learns from 81% artificial values.
-# * **Baseline fill (improvement):** subtract the bias baseline, fill missing **residuals** with 0
-#   (that is, "no information beyond the baseline"), factorize the residual matrix, then add the baseline back.
-#   This keeps the strong user and item effects and lets SVD model only the interactions.
-#
-# Like in the lab, `TruncatedSVD` reconstructs the whole matrix, so observed training ratings also change and the
-# training RMSE is a real reconstruction error.
 
-# %%
 def truncated_svd_model(train_df, n_components=5, fill="mean"):
     matrix = build_matrix(train_df).to_numpy()
     if fill == "mean":
@@ -520,34 +288,7 @@ results["TruncatedSVD - mean fill (k=5)"] = cross_validate(truncated_svd_model, 
 results["TruncatedSVD - baseline fill (k=5)"] = cross_validate(truncated_svd_model, n_components=5, fill="baseline")
 summarize(results)
 
-# %% [markdown]
-# ### 6b. Biased matrix factorization with SGD (lecture approach, same model as Surprise's `SVD`)
-#
-# This is the matrix factorization from the lecture. It learns **only from observed ratings**, so no filling is needed:
-#
-# $$ \hat r_{ui} = \mu + b_u + b_i + p_u \cdot q_i $$
-#
-# It minimizes the regularized squared error over observed ratings:
-#
-# $$ \sum_{(u,i)\,\text{observed}} (r_{ui} - \hat r_{ui})^2 + \lambda\,(b_u^2 + b_i^2 + \lVert p_u \rVert^2 + \lVert q_i \rVert^2) $$
-#
-# using stochastic gradient descent: for each observed rating (in random order), compute the error $e_{ui}$ and nudge
-# the parameters in the direction that reduces it:
-#
-# * $b_u \leftarrow b_u + \eta\,(e_{ui} - \lambda b_u)$, and the same for $b_i$
-# * $p_u \leftarrow p_u + \eta\,(e_{ui}\,q_i - \lambda p_u)$, and the same for $q_i$
-#
-# | Hyperparameter | Meaning |
-# |---|---|
-# | `n_factors` | number of latent factors $k$ (complexity) |
-# | `reg` | regularization $\lambda$ (higher = simpler, smoother model) |
-# | `lr` | learning rate $\eta$ |
-# | `n_epochs` | passes over the training ratings (more epochs = closer fit to training data) |
-#
-# We implement it in NumPy instead of installing Surprise, because Surprise needs a C compiler on recent Python versions.
-# Our implementation follows the same update rules, so the notebook runs with only the packages in `requirements.txt`.
 
-# %%
 def train_sgd_mf(train_df, n_factors=20, n_epochs=30, lr=0.01, reg=0.05, init_std=0.1,
                  random_state=RANDOM_STATE, eval_df=None):
     """Biased MF trained with SGD on observed ratings. Optionally tracks RMSE on eval_df after each epoch."""
@@ -598,35 +339,7 @@ summarize(results)
 default_table = summarize(results)
 default_table
 
-# %% [markdown]
-# **Interpretation**
-#
-# * **Global mean:** the reference point. Every personalized model should beat it.
-# * **Bias baseline:** a big jump, because user generosity and item quality explain most of the predictable variation.
-# * **KNNImputer (user and item):** worse than the bias baseline. Averaging raw ratings of only 5 neighbors that share few
-#   items is noisy, and Euclidean distance ignores rating scale differences between users.
-# * **Centered KNN with pearson_baseline:** clearly better than the raw versions, because neighbors only correct the baseline.
-# * **TruncatedSVD with mean fill:** learns mostly from artificial values; baseline fill helps substantially.
-# * **SGD MF with defaults:** overfits (small training RMSE, higher validation RMSE). Regularization and epochs need tuning.
-#
-# Next we tune the most promising families.
 
-# %% [markdown]
-# ## 8. Improve the models: hyperparameter tuning
-#
-# Every configuration is evaluated with the same 5-fold CV. We tune:
-#
-# | Model | Hyperparameters explored |
-# |---|---|
-# | Bias baseline | regularization $\lambda$ |
-# | KNNImputer (user / item) | number of neighbors, uniform vs distance weights |
-# | KNN CF (user / item) | similarity measure, number of neighbors $k$, shrinkage |
-# | TruncatedSVD | number of components, fill strategy |
-# | SGD MF | number of factors, regularization, number of epochs |
-#
-# ### 8a. Bias baseline regularization
-
-# %%
 bias_search = {}
 for reg in [0, 2, 5, 10, 15, 20, 30]:
     bias_search[reg] = cross_validate(bias_baseline_model, reg_user=reg, reg_item=reg)
@@ -636,14 +349,7 @@ best_bias_reg = bias_table.index[0]
 print("Best bias regularization:", best_bias_reg)
 bias_table
 
-# %% [markdown]
-# With $\lambda = 0$ the biases of users and items with few ratings are over-trusted (overfitting); with large
-# $\lambda$ the biases shrink too much toward 0 (underfitting). The best value sits in between.
 
-# %% [markdown]
-# ### 8b. KNNImputer: number of neighbors and weighting
-
-# %%
 imputer_search = {}
 for kind in ["user", "item"]:
     for weights in ["uniform", "distance"]:
@@ -663,16 +369,7 @@ ax.set(xscale="log", xlabel="Number of neighbors (k)", ylabel="Validation RMSE",
 ax.legend()
 plt.show()
 
-# %% [markdown]
-# Small k averages very few, noisy neighbors (high variance). Larger k averages more neighbors and the prediction
-# moves toward the item (or user) mean, which reduces variance. This version stays limited by raw averaging.
 
-# %% [markdown]
-# ### 8c. KNN CF: similarity measure and number of neighbors
-#
-# All four similarity measures, for user-based and item-based KNN, across several k (mean-centered, shrinkage 100).
-
-# %%
 knn_search = {}
 for kind in ["user", "item"]:
     for measure in ["cosine", "msd", "pearson", "pearson_baseline"]:
@@ -710,18 +407,6 @@ shrink_table = summarize(shrink_search)
 shrink_table.index.names = ["kind", "measure", "k", "shrinkage"]
 shrink_table
 
-# %% [markdown]
-# **Reading the KNN results**
-#
-# * `msd` works best for both kinds here. `cosine` on raw ratings mostly measures "both users rate high", which carries
-#   little information when most ratings are 4 or 5.
-# * Validation RMSE stops changing above roughly k = 40: an item has only about 30 raters in a training fold, and only
-#   those with positive similarity are used, so larger k includes no additional neighbors.
-# * Too few neighbors (k = 10 or 20) gives noisier corrections and a larger train-validation gap (overfitting).
-# * Some shrinkage beats none, because it down-weights similarities computed from only a handful of co-rated items.
-# * Item-based KNN beats user-based KNN, as expected from the larger minimum number of ratings per item.
-
-# %%
 best_user_knn = shrink_table.xs("user", level="kind").index[0]   # (measure, k, shrinkage)
 best_item_knn = shrink_table.xs("item", level="kind").index[0]
 print("Best user-based KNN (measure, k, shrinkage):", best_user_knn)
@@ -754,14 +439,7 @@ plt.tight_layout()
 plt.show()
 svd_table.head(8)
 
-# %% [markdown]
-# ### 8e. SGD matrix factorization: factors, regularization and epochs
-#
-# For each (n_factors, reg) pair we train on each fold and record the validation RMSE **after every epoch**.
-# Averaging those curves over the 5 folds gives the best number of epochs for that pair (a form of early stopping
-# chosen by cross-validation, not by the test set).
 
-# %%
 MAX_EPOCHS = 100
 mf_curves = {}
 for n_factors in [2, 10, 50, 100]:
@@ -814,15 +492,7 @@ best_mf_params = dict(n_factors=int(best_mf.n_factors), reg=float(best_mf.reg),
                       n_epochs=int(best_mf.best_epoch), lr=0.01)
 print("Best SGD MF parameters:", best_mf_params)
 
-# %% [markdown]
-# ### 8f. SGD MF: averaging several random starts
-#
-# SGD depends on the random initialization of the factors and the random order of the ratings. Two runs with
-# different seeds give slightly different factor matrices, and part of their difference is noise.
-# Averaging the predictions of several runs (same hyperparameters, different seeds) cancels part of that noise
-# (variance reduction, the same idea as bagging) without making any single model more complex.
 
-# %%
 mf_seed_search = {}
 for n_seeds in [1, 3, 5]:
     mf_seed_search[n_seeds] = cross_validate(sgd_mf_model, n_seeds=n_seeds, **best_mf_params)
