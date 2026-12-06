@@ -1,4 +1,5 @@
 import time
+from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -13,8 +14,12 @@ RANDOM_STATE = 42
 np.random.seed(RANDOM_STATE)
 pd.set_option("display.precision", 4)
 
-ratings = pd.read_csv("challenge3_train.csv")
-test_data = pd.read_csv("challenge3_test.csv")
+CHALLENGE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = CHALLENGE_DIR / "data"
+SUBMISSION_PATH = CHALLENGE_DIR / "submissions" / "predictions.csv"
+
+ratings = pd.read_csv(DATA_DIR / "challenge3_train.csv")
+test_data = pd.read_csv(DATA_DIR / "challenge3_test.csv")
 
 print("Training data:", ratings.shape)
 print("Test data:    ", test_data.shape)
@@ -690,14 +695,15 @@ else:
 
 test_predictions = np.clip(test_predictions, 1, 5)
 predictions = pd.DataFrame({"ID": test_data.ID, "rating": test_predictions})
-predictions.to_csv("predictions.csv", index=False)
+SUBMISSION_PATH.parent.mkdir(parents=True, exist_ok=True)
+predictions.to_csv(SUBMISSION_PATH, index=False)
 predictions.head()
 
 # %% [markdown]
 # ### Sanity checks on `predictions.csv`
 
 # %%
-saved = pd.read_csv("predictions.csv")
+saved = pd.read_csv(SUBMISSION_PATH)
 assert saved.shape == (2500, 2), saved.shape
 assert list(saved.columns) == ["ID", "rating"]
 assert saved.ID.equals(test_data.ID), "IDs must match the test file in the original order"
